@@ -1572,8 +1572,8 @@ namespace WeChatLocation
                 psi.StandardOutputEncoding = Encoding.UTF8;
                 psi.EnvironmentVariables["USERPROFILE"] = HomeDir;
                 psi.EnvironmentVariables["HOME"] = HomeDir;
-                psi.EnvironmentVariables["WX_LOC_CFG"] = ConfigPath;
-                psi.EnvironmentVariables["WX_LOC_STAT"] = StatusPath;
+                psi.EnvironmentVariables["WX_LOC_CONFIG"] = ConfigPath;
+                psi.EnvironmentVariables["WX_LOC_STATUS"] = StatusPath;
                 psi.EnvironmentVariables["TEMP"] = TempDir;
                 psi.EnvironmentVariables["TMP"] = TempDir;
                 psi.EnvironmentVariables["NODE_NO_WARNINGS"] = "1";
