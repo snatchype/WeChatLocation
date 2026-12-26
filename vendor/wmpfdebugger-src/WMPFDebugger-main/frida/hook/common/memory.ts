@@ -1,6 +1,10 @@
-// follow a chain of `*(ptr + offset)` dereferences
+// follow a chain of `*(ptr + offset)` dereferences (stops safely on null)
 export const readPointerChain = (base: NativePointer, offsets: number[]) =>
-    offsets.reduce((pointer, offset) => pointer.add(offset).readPointer(), base);
+    offsets.reduce(
+        (pointer, offset) =>
+            pointer.isNull() ? pointer : pointer.add(offset).readPointer(),
+        base,
+    );
 
 // libc++ std::string (arm64 / x86_64): { data, size, cap } when long,
 // 23 inline bytes + size byte when short; long flag is the top bit of byte 23

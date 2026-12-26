@@ -1,0 +1,17 @@
+{
+    "Version": 26791,
+    "LoadStartHookOffset": "0x30CF3D0",
+    "CDPFilterHookOffset": "0x3D6D460",
+    "CastToJsonHookOffset": "0xCC00860",
+    "ModernGuardLayout": {
+        "IndexContainerOffset": 64,
+        "ServerOffset": 928,
+        "ConfigChain": [856, 16],
+        "RemoteDebugModeOffset": 212,
+        "ScenePointerOffset": 456,
+        "SceneValueOffset": 80,
+        "SceneValue": 1101,
+        "WebSocketURLStringOffset": 392,
+        "WebSocketURLStringPointerOffsetX": 600
+    }
+}

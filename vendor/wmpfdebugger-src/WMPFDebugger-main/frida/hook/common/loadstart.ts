@@ -98,6 +98,11 @@ const patchMiniAppConfig = (
     config: HookConfig,
     options: HookOptions,
 ) => {
+    if (config.ModernGuardLayout) {
+        patchModernGuardLayout(indexContainer, config.ModernGuardLayout, options);
+        return;
+    }
+
     if (config.AppletStructOffsets) {
         patchAppletConfig(indexContainer, config.AppletStructOffsets, options);
         return;
@@ -141,6 +146,100 @@ const patchMiniAppConfig = (
     );
     send(`[hook] remote debug mode: ${remoteDebugModePtr.readInt()} -> 1`);
     remoteDebugModePtr.writeInt(1);
+};
+
+// Keep allocated std::string buffers alive for the lifetime of the Frida script
+// so JS GC never frees them while WeChatAppEx still holds pointers to them.
+// Memory.alloc returns 16-byte-aligned memory (low 2 bits == 0), which matches
+// protobuf TaggedStringPtr::kDefault so protobuf will not free them either.
+const pinnedUrlStrings = new Map<string, NativePointer>();
+
+const getPinnedUrlString = (value: string): NativePointer => {
+    let ptrBuf = pinnedUrlStrings.get(value);
+    if (ptrBuf === undefined) {
+        ptrBuf = Memory.alloc(24);
+        writeStdStringShort(ptrBuf, value);
+        pinnedUrlStrings.set(value, ptrBuf);
+    }
+    return ptrBuf;
+};
+
+// WMPF 26791+: OnLoadStart resolves a config pointer through
+// *(*(this + IndexContainerOffset) + ConfigChain...), then calls a helper
+// which checks: mode == 1, *(*(cfg + ScenePointerOffset) + SceneValueOffset) == 0x44d,
+// and non-empty TaggedStringPtr at cfg + WebSocketURLStringOffset.
+// DevToolsWebSocketServer::Start reads the actual WebSocket URL from
+// *(*(server + 8) + WebSocketURLStringPointerOffsetX) & ~3.
+const patchModernGuardLayout = (
+    indexContainer: NativePointer,
+    offsets: NonNullable<HookConfig["ModernGuardLayout"]>,
+    options: HookOptions,
+) => {
+    const ownerPtr = indexContainer.add(offsets.IndexContainerOffset).readPointer();
+    if (ownerPtr.isNull()) {
+        send("[hook] owner ptr is null, skipping");
+        return;
+    }
+
+    const targets: NativePointer[] = [ownerPtr];
+    if (offsets.ServerOffset !== undefined) {
+        const serverPtr = ownerPtr.add(offsets.ServerOffset).readPointer();
+        if (!serverPtr.isNull()) {
+            const launchConfigPtr = serverPtr.add(8).readPointer();
+            if (!launchConfigPtr.isNull() && !launchConfigPtr.equals(ownerPtr)) {
+                targets.push(launchConfigPtr);
+            }
+        }
+    }
+
+    const configPtr = readPointerChain(ownerPtr, offsets.ConfigChain);
+    if (configPtr.isNull()) {
+        send("[hook] launch config is null, skipping");
+        return;
+    }
+
+    const scenePtr = configPtr.add(offsets.ScenePointerOffset).readPointer();
+    if (scenePtr.isNull()) {
+        send("[hook] scene ptr is null, skipping");
+        return;
+    }
+
+    const sceneValuePtr = scenePtr.add(offsets.SceneValueOffset);
+    const currentScene = sceneValuePtr.readInt();
+    if (currentScene !== offsets.SceneValue) {
+        if (!patchScene(sceneValuePtr)) {
+            send(`[hook] scene ${currentScene} not in whitelist, skipping`);
+            return;
+        }
+        if (offsets.SceneValue !== 1101) {
+            sceneValuePtr.writeInt(offsets.SceneValue);
+        }
+    }
+
+    const websocketUrl = `ws://localhost:${options.debugPort}`;
+    const urlStringPtr = getPinnedUrlString(websocketUrl);
+
+    for (const targetOwner of targets) {
+        targetOwner.add(offsets.WebSocketURLStringPointerOffsetX).writePointer(urlStringPtr);
+        const targetConfig = targetOwner.equals(ownerPtr)
+            ? configPtr
+            : readPointerChain(targetOwner, offsets.ConfigChain);
+        if (targetConfig.isNull()) continue;
+
+        targetConfig.add(offsets.WebSocketURLStringOffset).writePointer(urlStringPtr);
+        const modePtr = targetConfig.add(offsets.RemoteDebugModeOffset);
+        send(`[hook] remote debug mode: ${modePtr.readInt()} -> 1`);
+        modePtr.writeInt(1);
+
+        if (!targetOwner.equals(ownerPtr)) {
+            const targetScenePtr = targetConfig.add(offsets.ScenePointerOffset).readPointer();
+            if (!targetScenePtr.isNull()) {
+                targetScenePtr.add(offsets.SceneValueOffset).writeInt(offsets.SceneValue);
+            }
+        }
+    }
+
+    send(`[hook] modern guard layout patched, websocket url: ${websocketUrl}`);
 };
 
 // xref: AppletIndexContainer::OnLoadStart

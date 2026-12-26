@@ -32,7 +32,7 @@ const main = async () => {
         await pluginHost.teardown();
         debugServer.close();
         proxyWss.close();
-        await wmpf.session.detach();
+        await wmpf.detach();
         process.exit(0);
     };
     process.on("SIGINT", shutdown);

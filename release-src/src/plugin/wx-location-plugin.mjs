@@ -714,12 +714,122 @@ function restoreInPage() {
     return { ok: true, restored: true };
 }
 
+function installWebGeo(cfg) {
+    var g = globalThis;
+    g.__WX_LOC_FAKE_CFG__ = cfg;
+    var w = g.__WX_LOC_WEB_STATE__;
+    if (!w) {
+        w = { origGeo: null, origWatch: null, origClear: null, origInvoke: null };
+        g.__WX_LOC_WEB_STATE__ = w;
+        function fake(type) {
+            var c = g.__WX_LOC_FAKE_CFG__ || cfg;
+            var st = g.__WX_LOC_FAKE_STATE_V1__;
+            if (st && typeof st.getLoc === "function") {
+                return st.getLoc(type === "gcj02" ? "gcj02" : "wgs84");
+            }
+            return {
+                latitude: Number(c.latitude),
+                longitude: Number(c.longitude),
+                accuracy: Number(c.accuracy) || 10,
+                altitude: Number(c.altitude) || 0,
+                verticalAccuracy: 10,
+                horizontalAccuracy: Number(c.accuracy) || 10,
+                speed: Number(c.speed) || 0,
+            };
+        }
+        function position() {
+            var f = fake("wgs84");
+            return {
+                coords: {
+                    latitude: f.latitude,
+                    longitude: f.longitude,
+                    accuracy: f.accuracy,
+                    altitude: f.altitude,
+                    altitudeAccuracy: f.verticalAccuracy,
+                    heading: 0,
+                    speed: f.speed || 0,
+                },
+                timestamp: Date.now(),
+            };
+        }
+        var geo = g.navigator && g.navigator.geolocation;
+        if (geo) {
+            try {
+                w.origGeo = geo.getCurrentPosition;
+                w.origWatch = geo.watchPosition;
+                w.origClear = geo.clearWatch;
+                geo.getCurrentPosition = function (success) {
+                    var p = position();
+                    setTimeout(function () {
+                        try { if (typeof success === "function") success(p); } catch (e) {}
+                    }, 0);
+                };
+                geo.watchPosition = function (success) {
+                    var p = position();
+                    setTimeout(function () {
+                        try { if (typeof success === "function") success(p); } catch (e) {}
+                    }, 0);
+                    return setInterval(function () {
+                        if (typeof success === "function") {
+                            try { success(position()); } catch (e) {}
+                        }
+                    }, 1000);
+                };
+                geo.clearWatch = function (id) {
+                    try { clearInterval(id); } catch (e) {}
+                };
+            } catch (e) {}
+        }
+        var bridge = g.WeixinJSBridge;
+        if (bridge && typeof bridge.invoke === "function") {
+            try {
+                w.origInvoke = bridge.invoke;
+                bridge.invoke = function (name, params, callback) {
+                    if (name === "getLocation") {
+                        var type = params && params.type === "gcj02" ? "gcj02" : "wgs84";
+                        var res = fake(type);
+                        res.errMsg = "getLocation:ok";
+                        res.err_msg = "getLocation:ok";
+                        setTimeout(function () {
+                            try { if (typeof callback === "function") callback(res); } catch (e) {}
+                        }, 0);
+                        return;
+                    }
+                    return w.origInvoke.apply(bridge, arguments);
+                };
+            } catch (e) {}
+        }
+    }
+    return { ok: true, web: true };
+}
+
+function restoreWebGeo() {
+    var g = globalThis;
+    var w = g.__WX_LOC_WEB_STATE__;
+    if (!w) return { ok: true, restored: false };
+    var geo = g.navigator && g.navigator.geolocation;
+    try {
+        if (geo && w.origGeo) geo.getCurrentPosition = w.origGeo;
+        if (geo && w.origWatch) geo.watchPosition = w.origWatch;
+        if (geo && w.origClear) geo.clearWatch = w.origClear;
+    } catch (e) {}
+    try {
+        if (g.WeixinJSBridge && w.origInvoke) g.WeixinJSBridge.invoke = w.origInvoke;
+    } catch (e) {}
+    try { delete g.__WX_LOC_WEB_STATE__; } catch (e) {}
+    return { ok: true, restored: true };
+}
+
 const PROBE_EXPR = `JSON.stringify({
     wx: typeof wx,
     page: typeof Page,
     getApp: typeof getApp,
     getLocation: (typeof wx === 'object' && wx) ? typeof wx.getLocation : 'undefined',
-    getFuzzy: (typeof wx === 'object' && wx) ? typeof wx.getFuzzyLocation : 'undefined'
+    getFuzzy: (typeof wx === 'object' && wx) ? typeof wx.getFuzzyLocation : 'undefined',
+    geo: (typeof navigator === 'object' && navigator && navigator.geolocation)
+        ? typeof navigator.geolocation.getCurrentPosition : 'undefined',
+    bridge: (typeof WeixinJSBridge === 'object' && WeixinJSBridge)
+        ? typeof WeixinJSBridge.invoke : 'undefined'
 })`;
 
 function installExpr(cfg) {
@@ -728,6 +838,14 @@ function installExpr(cfg) {
 
 function restoreExpr() {
     return `(${restoreInPage.toString()})()`;
+}
+
+function installWebExpr(cfg) {
+    return `(${installWebGeo.toString()})(${JSON.stringify(cfg)})`;
+}
+
+function restoreWebExpr() {
+    return `(${restoreWebGeo.toString()})()`;
 }
 
 function writeTextFile(file, text) {
@@ -791,13 +909,13 @@ function writeStatus() {
     }
 }
 
-async function evaluate(st, contextId, expression) {
+async function evaluate(st, contextId, expression, sessionId) {
     const result = await st.cdp.send("Runtime.evaluate", {
         expression,
         contextId,
         returnByValue: true,
         awaitPromise: false,
-    });
+    }, sessionId);
     if (result && result.exceptionDetails) {
         const text = result.exceptionDetails.text ||
             (result.exceptionDetails.exception && result.exceptionDetails.exception.description) ||
@@ -807,14 +925,45 @@ async function evaluate(st, contextId, expression) {
     return result;
 }
 
-async function applyContext(st, contextId, c) {
+async function applyContext(st, key, c) {
+    const contextId = c.contextId;
+    const sessionId = c.sessionId;
     try {
         if (config.enabled) {
-            await evaluate(st, contextId, installExpr(config));
-            if (!c.patched) logInfo("patched location APIs in context " + contextId);
-            c.patched = true;
-        } else if (c.patched) {
-            await evaluate(st, contextId, restoreExpr());
+            let patchedWx = false;
+            let patchedWeb = false;
+            if (c.hasWx) {
+                try {
+                    await evaluate(st, contextId, installExpr(config), sessionId);
+                    patchedWx = true;
+                } catch (e) {
+                    if (!st.closed) logError("context " + contextId + " wx update failed:", e);
+                }
+            }
+            if (c.hasWeb) {
+                try {
+                    await evaluate(st, contextId, installWebExpr(config), sessionId);
+                    patchedWeb = true;
+                } catch (e) {
+                    if (!st.closed) logError("context " + contextId + " web update failed:", e);
+                }
+            }
+            if ((patchedWx || patchedWeb) && !c.patched) {
+                logInfo("patched location APIs in context " + contextId +
+                    (sessionId ? " [" + String(sessionId).slice(0, 8) + "]" : ""));
+            }
+            if (patchedWx) c.patchedWx = true;
+            if (patchedWeb) c.patchedWeb = true;
+            c.patched = !!(c.patchedWx || c.patchedWeb);
+        } else if (c.patched || c.patchedWx || c.patchedWeb) {
+            if (c.patchedWx) {
+                try { await evaluate(st, contextId, restoreExpr(), sessionId); } catch (e) {}
+            }
+            if (c.patchedWeb) {
+                try { await evaluate(st, contextId, restoreWebExpr(), sessionId); } catch (e) {}
+            }
+            c.patchedWx = false;
+            c.patchedWeb = false;
             c.patched = false;
             logInfo("restored location APIs in context " + contextId);
         }
@@ -823,47 +972,99 @@ async function applyContext(st, contextId, c) {
     }
 }
 
-async function probeAndPatch(st, contextId) {
+async function probeAndPatch(st, contextId, sessionId) {
     if (st.closed) return;
     let parsed;
     try {
-        const result = await evaluate(st, contextId, PROBE_EXPR);
+        const result = await evaluate(st, contextId, PROBE_EXPR, sessionId);
         const value = result && result.result ? result.result.value : undefined;
         if (typeof value !== "string") return;
         parsed = JSON.parse(value);
     } catch (e) {
         return; // Context may have gone away between creation and probing.
     }
-    if (!parsed || parsed.wx !== "object" || parsed.getLocation !== "function") return;
-    const isAppService = parsed.page === "function" || parsed.getApp === "function";
-    if (!isAppService) return;
+    if (!parsed) return;
+    const hasWx = parsed.wx === "object" && parsed.getLocation === "function";
+    const hasWeb = parsed.geo === "function" || parsed.bridge === "function";
+    if (!hasWx && !hasWeb) return;
 
-    let c = st.contexts.get(contextId);
+    const key = (sessionId || "") + ":" + contextId;
+    let c = st.contexts.get(key);
     if (!c) {
-        c = { appservice: true, patched: false };
-        st.contexts.set(contextId, c);
+        c = {
+            contextId,
+            sessionId: sessionId || "",
+            hasWx,
+            hasWeb,
+            patched: false,
+            patchedWx: false,
+            patchedWeb: false,
+        };
+        st.contexts.set(key, c);
+    } else {
+        c.hasWx = c.hasWx || hasWx;
+        c.hasWeb = c.hasWeb || hasWeb;
     }
-    await applyContext(st, contextId, c);
+    await applyContext(st, key, c);
     writeStatus();
 }
 
 function handleEvent(st, event) {
-    if (!event || event.sessionId) return;
+    if (!event) return;
+    const sessionId = event.sessionId;
+    if (event.method === "Target.attachedToTarget") {
+        const childSessionId = event.params && event.params.sessionId;
+        if (childSessionId) {
+            st.queue = st.queue.then(async () => {
+                try {
+                    await st.cdp.send("Runtime.enable", {}, childSessionId);
+                } catch (e) {
+                    if (!st.closed) logError("child Runtime.enable failed:", e);
+                }
+                try {
+                    await st.cdp.send("Target.setAutoAttach", {
+                        autoAttach: true,
+                        waitForDebuggerOnStart: false,
+                        flatten: true,
+                    }, childSessionId);
+                } catch (e) {}
+            }).catch((e) => {
+                if (!st.closed) logError("child target handling failed:", e);
+            });
+        }
+        return;
+    }
+    if (event.method === "Target.detachedFromTarget") {
+        const detachedId = event.params && event.params.sessionId;
+        if (detachedId) {
+            for (const [key, c] of [...st.contexts.entries()]) {
+                if (c.sessionId === detachedId) st.contexts.delete(key);
+            }
+            writeStatus();
+        }
+        return;
+    }
     if (event.method === "Runtime.executionContextCreated") {
         const ctxObj = event.params && event.params.context;
         if (!ctxObj || typeof ctxObj.id !== "number") return;
         const contextId = ctxObj.id;
-        st.queue = st.queue.then(() => probeAndPatch(st, contextId)).catch((e) => {
+        st.queue = st.queue.then(() => probeAndPatch(st, contextId, sessionId)).catch((e) => {
             if (!st.closed) logError("context handling failed:", e);
         });
     } else if (event.method === "Runtime.executionContextDestroyed") {
         const id = event.params ? event.params.executionContextId : undefined;
         if (typeof id === "number") {
-            st.contexts.delete(id);
+            st.contexts.delete((sessionId || "") + ":" + id);
             writeStatus();
         }
     } else if (event.method === "Runtime.executionContextsCleared") {
-        st.contexts.clear();
+        if (sessionId) {
+            for (const [key, c] of [...st.contexts.entries()]) {
+                if (c.sessionId === sessionId) st.contexts.delete(key);
+            }
+        } else {
+            st.contexts.clear();
+        }
         writeStatus();
     }
 }
@@ -871,9 +1072,9 @@ function handleEvent(st, event) {
 async function refreshAll() {
     for (const st of states.values()) {
         if (st.closed) continue;
-        for (const [contextId, c] of st.contexts.entries()) {
-            if (!st.contexts.has(contextId)) continue;
-            await applyContext(st, contextId, c);
+        for (const [key, c] of st.contexts.entries()) {
+            if (!st.contexts.has(key)) continue;
+            await applyContext(st, key, c);
         }
     }
 }
@@ -976,6 +1177,34 @@ const plugin = {
         } catch (e) {
             if (!st.closed) logError("Runtime.enable failed:", e);
         }
+        try {
+            await cdp.send("Target.setAutoAttach", {
+                autoAttach: true,
+                waitForDebuggerOnStart: false,
+                flatten: true,
+            });
+        } catch (e) {
+            if (!st.closed) logError("Target.setAutoAttach failed:", e);
+        }
+        try {
+            const targets = await cdp.send("Target.getTargets");
+            const infos = targets && targets.targetInfos ? targets.targetInfos : [];
+            const rootId = miniapp.target && miniapp.target.targetId;
+            for (const info of infos) {
+                if (!info || !info.targetId || info.targetId === rootId) continue;
+                try {
+                    const attached = await cdp.send("Target.attachToTarget", {
+                        targetId: info.targetId,
+                        flatten: true,
+                    });
+                    if (attached && attached.sessionId) {
+                        await cdp.send("Runtime.enable", {}, attached.sessionId);
+                    }
+                } catch (e) {}
+            }
+        } catch (e) {
+            if (!st.closed) logError("Target.getTargets failed:", e);
+        }
     },
 
     async teardown() {
@@ -987,9 +1216,13 @@ const plugin = {
         const tasks = [];
         for (const st of states.values()) {
             if (!st.cdp) continue;
-            for (const [contextId, c] of st.contexts.entries()) {
-                if (c.patched && !st.closed) {
-                    tasks.push(evaluate(st, contextId, restoreExpr()).catch(() => {}));
+            for (const c of st.contexts.values()) {
+                if (st.closed) continue;
+                if (c.patchedWx) {
+                    tasks.push(evaluate(st, c.contextId, restoreExpr(), c.sessionId).catch(() => {}));
+                }
+                if (c.patchedWeb) {
+                    tasks.push(evaluate(st, c.contextId, restoreWebExpr(), c.sessionId).catch(() => {}));
                 }
             }
         }

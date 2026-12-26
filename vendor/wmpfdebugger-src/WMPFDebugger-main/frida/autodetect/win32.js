@@ -709,6 +709,329 @@ const validateCastToJsonAbi = (instructions) => {
     }
 };
 
+const isUntagMask = (operand) => {
+    if (operand === null) return false;
+    const raw = String(operand.value).trim().toLowerCase();
+    if (raw === "-4" || raw === "0xfffffffffffffffc" || raw === "0xfffffffc") {
+        return true;
+    }
+    const num = parseNumber(operand.value);
+    return num !== null && (num === -4 || (num | 0) === -4);
+};
+
+const disassembleLeaf = (module, startOffset, maxSize = 0x120) => {
+    const instructions = [];
+    let offset = startOffset;
+    const limit = Math.min(module.size, startOffset + maxSize);
+    while (offset < limit) {
+        const instruction = Instruction.parse(module.base.add(offset));
+        if (instruction.size <= 0 || offset + instruction.size > limit) {
+            break;
+        }
+        if (instruction.mnemonic === "int3" || instruction.mnemonic === "ud2") {
+            break;
+        }
+        instructions.push(instruction);
+        offset += instruction.size;
+    }
+    return instructions;
+};
+
+const collectTwoStepCalls = (module, instructions) => {
+    const calls = [];
+    for (let index = 0; index < instructions.length; index++) {
+        const target = directCallTarget(module, instructions[index]);
+        if (target === null) continue;
+        const expr = resolveRegister(instructions, index, "rcx");
+        const chain = unwrapLoadChain(expr);
+        if (chain !== null && chain.argumentIndex === 0 && chain.offsets.length === 2) {
+            calls.push({ target, offsets: chain.offsets });
+        }
+    }
+    return calls;
+};
+
+const parseModernGuardHelper = (module, helperOffset) => {
+    const instructions = disassembleLeaf(module, helperOffset, 0x120);
+    let state = new Map([["rcx", argumentExpression(0)]]);
+    const branchStates = new Map();
+
+    let configOffset = null;
+    let modeOffset = null;
+    let scenePointerOffset = null;
+    let sceneValueOffset = null;
+    let debugStringOffset = null;
+
+    const unwrapConfigOffset = (expr) => {
+        if (expr && expr.kind === "load" && expr.base && expr.base.kind === "arg" && expr.base.index === 0) {
+            return expr.offset;
+        }
+        return null;
+    };
+
+    for (const instruction of instructions) {
+        const curOff = toOffset(module, instruction.address);
+        if (branchStates.has(curOff)) {
+            state = new Map(branchStates.get(curOff));
+        }
+
+        const mnem = instruction.mnemonic;
+        if (mnem.startsWith("j")) {
+            const imm = immediateOperand(instruction, 0);
+            if (imm !== null) {
+                try {
+                    const tgt = ptr(String(imm.value));
+                    if (tgt.compare(module.base) >= 0 && tgt.compare(module.base.add(module.size)) < 0) {
+                        const tgtOff = toOffset(module, tgt);
+                        if (tgtOff > curOff && !branchStates.has(tgtOff)) {
+                            branchStates.set(tgtOff, new Map(state));
+                        }
+                    }
+                } catch (_) {}
+            }
+            continue;
+        }
+        if (mnem === "ret") {
+            state = new Map();
+            continue;
+        }
+        if (mnem === "cmp") {
+            const cmp = comparisonMemoryAndImmediate(instruction);
+            if (cmp !== null) {
+                const baseExpr = state.get(cmp.baseRegister) ?? null;
+                if (cmp.immediate === 1 && baseExpr !== null) {
+                    const cfgOff = unwrapConfigOffset(baseExpr);
+                    if (cfgOff !== null) {
+                        configOffset = cfgOff;
+                        modeOffset = cmp.displacement;
+                    }
+                } else if (cmp.immediate === 1101 && baseExpr !== null && baseExpr.kind === "load") {
+                    const cfgOff = unwrapConfigOffset(baseExpr.base);
+                    if (cfgOff !== null) {
+                        configOffset = cfgOff;
+                        scenePointerOffset = baseExpr.offset;
+                        sceneValueOffset = cmp.displacement;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Check for short-string length read at [untaggedPtr + 0x17]
+        if (mnem === "movsx" || mnem === "movzx" || mnem === "mov") {
+            const srcMem = memoryOperand(instruction, 1);
+            if (srcMem !== null && !hasIndexRegister(srcMem) && srcMem.size === 1) {
+                const baseReg = canonicalRegister(srcMem.value.base);
+                const disp = memoryDisplacement(srcMem);
+                const baseExpr = baseReg ? (state.get(baseReg) ?? null) : null;
+                if (disp === 0x17 && baseExpr && baseExpr.kind === "untag" && baseExpr.base && baseExpr.base.kind === "load") {
+                    const cfgOff = unwrapConfigOffset(baseExpr.base.base);
+                    if (cfgOff !== null) {
+                        configOffset = cfgOff;
+                        debugStringOffset = baseExpr.base.offset;
+                    }
+                }
+            }
+        }
+
+        const dst = registerOperand(instruction, 0);
+        if (dst === null) continue;
+        const dstReg = canonicalRegister(dst.value);
+        if (dstReg === null) continue;
+
+        if (mnem === "mov") {
+            const srcReg = registerOperand(instruction, 1);
+            const srcMem = memoryOperand(instruction, 1);
+            if (srcReg !== null) {
+                const srcCanon = canonicalRegister(srcReg.value);
+                if (srcCanon && state.has(srcCanon)) {
+                    state.set(dstReg, state.get(srcCanon));
+                } else {
+                    state.delete(dstReg);
+                }
+            } else if (srcMem !== null && srcMem.size === Process.pointerSize && !hasIndexRegister(srcMem)) {
+                const baseReg = canonicalRegister(srcMem.value.base);
+                const disp = memoryDisplacement(srcMem);
+                const baseExpr = baseReg ? (state.get(baseReg) ?? null) : null;
+                if (baseExpr !== null && disp !== null) {
+                    state.set(dstReg, loadExpression(baseExpr, disp));
+                } else {
+                    state.delete(dstReg);
+                }
+            } else {
+                state.delete(dstReg);
+            }
+        } else if (mnem === "cmovne" || mnem === "cmove") {
+            const srcReg = registerOperand(instruction, 1);
+            const srcCanon = srcReg ? canonicalRegister(srcReg.value) : null;
+            if (srcCanon && state.has(srcCanon)) {
+                state.set(dstReg, state.get(srcCanon));
+            }
+        } else if (mnem === "and") {
+            const imm = immediateOperand(instruction, 1);
+            if (isUntagMask(imm) && state.has(dstReg)) {
+                state.set(dstReg, { kind: "untag", base: state.get(dstReg) });
+            } else {
+                state.delete(dstReg);
+            }
+        } else if (operandWritesRegister(dst, dstReg)) {
+            state.delete(dstReg);
+        }
+    }
+
+    if (
+        configOffset === null ||
+        modeOffset === null ||
+        scenePointerOffset === null ||
+        sceneValueOffset === null ||
+        debugStringOffset === null
+    ) {
+        return null;
+    }
+
+    return {
+        configOffset,
+        modeOffset,
+        scenePointerOffset,
+        sceneValueOffset,
+        debugStringOffset,
+    };
+};
+
+const recoverTaggedWebSocketUrlOffset = (startInstructions, expectedLaunchOffset) => {
+    const candidates = new Set();
+    for (let index = 0; index < startInstructions.length; index++) {
+        const insn = startInstructions[index];
+        if (insn.mnemonic !== "and") continue;
+        const dst = registerOperand(insn, 0);
+        const imm = immediateOperand(insn, 1);
+        if (dst === null || !isUntagMask(imm)) continue;
+        const reg = canonicalRegister(dst.value);
+        if (reg === null) continue;
+
+        const expr = resolveRegister(startInstructions, index, reg);
+        const chain = unwrapLoadChain(expr);
+        if (
+            chain === null ||
+            chain.argumentIndex !== 0 ||
+            chain.offsets.length !== 2 ||
+            chain.offsets[0] !== expectedLaunchOffset
+        ) {
+            continue;
+        }
+
+        // Verify [reg + 0x17] is checked as a libc++ std::string shortly after
+        let sawStringCheck = false;
+        for (let k = index + 1; k < Math.min(startInstructions.length, index + 12); k++) {
+            for (const op of operandsOf(startInstructions[k])) {
+                if (
+                    op.type === "mem" &&
+                    op.size === 1 &&
+                    !hasIndexRegister(op) &&
+                    canonicalRegister(op.value.base) === reg &&
+                    memoryDisplacement(op) === 0x17
+                ) {
+                    sawStringCheck = true;
+                    break;
+                }
+            }
+            if (sawStringCheck) break;
+        }
+        if (sawStringCheck) {
+            candidates.add(chain.offsets[1]);
+        }
+    }
+
+    if (candidates.size !== 1) {
+        throw new Error(
+            `tagged websocket URL string: expected one offset, found ${candidates.size}`,
+        );
+    }
+    return Array.from(candidates)[0];
+};
+
+const detectModernGuardLayout = (
+    module,
+    loadStart,
+    start,
+    filter,
+    cast,
+    loadInstructions,
+    startInstructions,
+    filterInstructions,
+    castPrefix,
+    serverChain,
+) => {
+    const loadCalls = collectTwoStepCalls(module, loadInstructions).filter(
+        (c) => c.offsets[0] === serverChain[0],
+    );
+    const startCalls = collectTwoStepCalls(module, startInstructions);
+
+    const matches = [];
+    for (const lc of loadCalls) {
+        for (const sc of startCalls) {
+            if (lc.target === sc.target && lc.offsets[1] === sc.offsets[1]) {
+                const parsed = parseModernGuardHelper(module, lc.target);
+                if (parsed !== null) {
+                    matches.push({
+                        helper: lc.target,
+                        ownerConfigOffset: lc.offsets[1],
+                        launchBackOffset: sc.offsets[0],
+                        ...parsed,
+                    });
+                }
+            }
+        }
+    }
+
+    const unique = new Map(
+        matches.map((m) => [
+            `${m.helper}:${m.ownerConfigOffset}:${m.configOffset}:${m.modeOffset}:${m.scenePointerOffset}:${m.sceneValueOffset}:${m.debugStringOffset}`,
+            m,
+        ]),
+    );
+    if (unique.size !== 1) {
+        throw new Error(
+            `ModernGuardLayout helper: expected one candidate, found ${unique.size}`,
+        );
+    }
+    const guard = Array.from(unique.values())[0];
+    const urlPtrOffset = recoverTaggedWebSocketUrlOffset(
+        startInstructions,
+        guard.launchBackOffset,
+    );
+
+    assertPointerOffsets("server pointer chain", serverChain);
+    assertPointerOffsets("modern guard config chain", [guard.ownerConfigOffset, guard.configOffset]);
+    assertFieldOffset("remote debug mode", guard.modeOffset, 4);
+    assertFieldOffset("scene pointer", guard.scenePointerOffset, 8);
+    assertFieldOffset("scene value", guard.sceneValueOffset, 4);
+    assertFieldOffset("debug string pointer", guard.debugStringOffset, 8);
+    assertFieldOffset("websocket URL pointer", urlPtrOffset, 8);
+
+    if (!containsDirectCall(module, filterInstructions, cast.begin)) {
+        throw new Error("SendToClientFilter does not call the detected CastToJson");
+    }
+    validateCastToJsonAbi(castPrefix);
+
+    return {
+        LoadStartHookOffset: toHex(loadStart.begin),
+        CDPFilterHookOffset: toHex(filter.begin),
+        CastToJsonHookOffset: toHex(cast.begin),
+        ModernGuardLayout: {
+            IndexContainerOffset: serverChain[0],
+            ServerOffset: serverChain[1],
+            ConfigChain: [guard.ownerConfigOffset, guard.configOffset],
+            RemoteDebugModeOffset: guard.modeOffset,
+            ScenePointerOffset: guard.scenePointerOffset,
+            SceneValueOffset: guard.sceneValueOffset,
+            SceneValue: 1101,
+            WebSocketURLStringOffset: guard.debugStringOffset,
+            WebSocketURLStringPointerOffsetX: urlPtrOffset,
+        },
+    };
+};
+
 const detectModern = (module, functions, xrefs, loadStart) => {
     const startOffset = requireUnique(
         "DevToolsWebSocketServer::Start",
@@ -738,8 +1061,28 @@ const detectModern = (module, functions, xrefs, loadStart) => {
         start.begin,
         "OnLoadStart -> DevToolsWebSocketServer::Start",
     );
-    const loadGuard = recoverRemoteGuard(loadInstructions, "OnLoadStart");
-    const startGuard = recoverRemoteGuard(startInstructions, "DevToolsWebSocketServer::Start");
+
+    let loadGuard;
+    let startGuard;
+    try {
+        loadGuard = recoverRemoteGuard(loadInstructions, "OnLoadStart");
+        startGuard = recoverRemoteGuard(startInstructions, "DevToolsWebSocketServer::Start");
+    } catch (_) {
+        // WMPF 26760/26791+ delegates the remote-debug guard check to a helper
+        // and uses protobuf TaggedStringPtr slots for the debug/WebSocket URLs.
+        return detectModernGuardLayout(
+            module,
+            loadStart,
+            start,
+            filter,
+            cast,
+            loadInstructions,
+            startInstructions,
+            filterInstructions,
+            castPrefix,
+            serverChain,
+        );
+    }
 
     assertPointerOffsets("server pointer chain", serverChain);
     assertPointerOffsets("OnLoadStart remote config chain", loadGuard.rootOffsets);

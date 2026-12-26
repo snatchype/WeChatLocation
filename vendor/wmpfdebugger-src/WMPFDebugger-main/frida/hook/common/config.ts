@@ -22,6 +22,19 @@ export type HookConfig = {
         WebSocketURLStringOffset: number;
         DebugStringOffset?: number;
     };
+    // WMPF 26791+ layout: OnLoadStart obtains a launch config through an
+    // additional indirection and delegates the actual guard check to a helper.
+    ModernGuardLayout?: {
+        IndexContainerOffset: number;
+        ServerOffset?: number;
+        ConfigChain: number[];
+        RemoteDebugModeOffset: number;
+        ScenePointerOffset: number;
+        SceneValueOffset: number;
+        SceneValue: number;
+        WebSocketURLStringOffset: number;
+        WebSocketURLStringPointerOffsetX: number;
+    };
 };
 
 // runtime options passed from the host
