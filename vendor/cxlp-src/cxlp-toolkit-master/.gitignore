@@ -1,0 +1,69 @@
+# ===== 一、绝对不能入库：本机账号与凭据 =====
+accounts/
+accounts.json
+*/accounts.json
+out/accounts.jsonl
+out/rec/
+bodies_state.json
+hub.json
+timer.json
+*/timer.json
+*.pem
+*.key
+*.jks
+*.keystore
+.env
+env
+
+# ===== 二、绝对不能入库：第三方源码与二进制 =====
+# 解包的小程序源码（步道乐跑/苍霞乐跑，第三方版权）
+data/unpacked/
+data/samples/harvest.json
+data/samples/record_detail_sample.json
+data/samples/oss_sts.json
+data/samples/probe-report.txt
+
+# 历史归档（含旧客户端 exe、旧服务端、爆破/解密脚本、87MB 发布包）
+_archive/
+
+# 安卓 Xposed 模块产物
+module/*.apk
+
+# frida hook 库与 C 验证器产物
+native/*.dll
+native/validate
+native/*.o
+
+# ===== 三、绝对不能入库：会话记忆与本地路径 =====
+.workbuddy/
+.workbuddy-ai/
+.claude/
+*.log
+
+# ===== 四、构建产物与缓存 =====
+build/
+dist/
+build_pyd/
+out/
+*.spec
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+node_modules/
+
+# ===== 五、系统与编辑器 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+
+# ===== 六、工程内部文档（不随公开仓推送）=====
+# 只挡根目录，包内的 docs/ 与 assets/ 要保留
+/docs/
+/assets/
+/_archive/
+README.md.bak

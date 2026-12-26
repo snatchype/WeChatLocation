@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>地图选点 - 微信小程序定位修改器</title>
+<link rel="stylesheet" href="/map/vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="/map/map.css">
+</head>
+<body>
+<div id="app">
+  <div id="bar">
+    <span class="brand">地图选点</span>
+    <label class="jump">快速跳转
+      <select id="citySelect"><option value="">选择城市...</option></select>
+    </label>
+    <div class="coords">
+      <span>纬度</span><b id="latText">--</b>
+      <span>经度</span><b id="lonText">--</b>
+      <span class="cs">WGS-84</span>
+    </div>
+    <button id="confirmBtn" type="button">使用此位置</button>
+    <span id="msg" class="msg"></span>
+  </div>
+  <div id="mapWrap">
+    <div id="map"></div>
+    <div id="hint">在地图上点击选择位置，拖动标记或地图可微调。坐标会自动换算为 WGS-84（微信 wx.getLocation 默认坐标系）；底图来自高德地图（GCJ-02，已自动换算）。</div>
+  </div>
+</div>
+<script src="/map/vendor/leaflet/leaflet.js"></script>
+<script src="/map/map.js"></script>
+</body>
+</html>

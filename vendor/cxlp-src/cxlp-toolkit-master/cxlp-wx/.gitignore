@@ -1,0 +1,15 @@
+# 本机账号与配置，绝不入库
+accounts.json
+timer.json
+*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 打包产物
+build/
+dist/
+*.spec

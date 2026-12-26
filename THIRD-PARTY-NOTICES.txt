@@ -1,0 +1,48 @@
+Third-party notices
+===================
+
+WMPFDebugger
+------------
+https://github.com/evi0s/WMPFDebugger
+License: GPL-2.0-only
+The complete corresponding source code (TypeScript sources, Frida hook scripts,
+plugin API declarations, docs and the modified node_modules native binaries used
+for Windows x64) is included in runtime/wmpfdebugger. Its LICENSE file is at
+runtime/wmpfdebugger/LICENSE.
+
+Node.js
+-------
+https://nodejs.org/
+License: MIT and other licenses (see runtime/NODE_LICENSE.txt)
+The bundled runtime/node.exe is Node.js v24.22.3 for Windows x64.
+
+Other runtime packages
+----------------------
+The node_modules directory includes third-party packages installed from npm
+(frida, tsx, esbuild, protobufjs, ws and their dependencies). Each package
+retains its own license in its package directory.
+
+Python
+------
+https://www.python.org/
+License: PSF License (see runtime/python/LICENSE.txt)
+The bundled runtime/python is a trimmed Python 3.12.14 runtime for Windows x64.
+
+Python packages
+---------------
+requests 2.32.3, cryptography 51.0.1, urllib3 2.8.1, idna 3.9,
+charset-normalizer 3.5.3, certifi 2026.7.22, cffi 2.1.1, pycparser 3.12.
+They are installed in runtime/pylib; each package retains its own license
+metadata in its .dist-info directory and/or package files.
+
+cxlp-toolkit
+------------
+https://github.com/yhgeo/cxlp-toolkit
+The cxlp-local core (account, runner, stats, protocol and related modules) is
+included in runtime/cxlp/core and integrated into the GUI through bridge.py and
+cxlp-grab.cjs. The upstream repository does not include a separate LICENSE file;
+please comply with its README usage terms (no batch proxy running, no public
+service, etc.) in addition to applicable copyright law.
+
+This project's own GUI and plugin source code are in src/ and licensed under
+the MIT License (see LICENSE.txt).
